@@ -32,7 +32,7 @@ jobs:
           android {
             namespace 'com.nova'
             compileSdk 34
-            defaultConfig { applicationId 'com.nova'; minSdk 24; targetSdk 34; versionCode 5; versionName '5.0' }
+            defaultConfig { applicationId 'com.nova'; minSdk 24; targetSdk 34; versionCode 7; versionName '7.0' }
             compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
             kotlinOptions { jvmTarget = '17' }
           }
@@ -52,10 +52,14 @@ jobs:
               <category android:name="android.intent.category.LAUNCHER"/>
             </intent></queries>
             <application android:label="Nova" android:allowBackup="false" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
                   <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.ASSIST"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
                 </intent-filter>
               </activity>
             </application>
@@ -121,11 +125,26 @@ jobs:
                 override fun onDone(id: String?) = js("hablando(false)")
                 @Deprecated("") override fun onError(id: String?) = js("hablando(false)")
               })
-              StorageService.unpack(this, "model-es", "model", { m -> model = m }, { _ -> })
+              StorageService.unpack(this, "model-es", "model", { m -> model = m; if (intent.action == Intent.ACTION_ASSIST) oir() }, { _ -> })
             }
+
+            override fun onNewIntent(i: Intent) {
+              super.onNewIntent(i)
+              if (i.action == Intent.ACTION_ASSIST) web.postDelayed({ oir() }, 400)
+            }
+
+            private fun importar3d(uri: Uri) = Thread {
+              try {
+                val f = java.io.File(filesDir, "l2d/_3d/modelo.glb"); f.parentFile?.mkdirs()
+                contentResolver.openInputStream(uri)!!.use { e -> f.outputStream().use { e.copyTo(it) } }
+                val ok = f.inputStream().use { val b = ByteArray(4); it.read(b) == 4 && String(b) == "glTF" }
+                if (ok) js("modelo3d()") else js("aviso('Ese archivo no es un modelo .glb o .vrm')")
+              } catch (e: Exception) { js("aviso('No pude abrir ese modelo')") }
+            }.start()
 
             override fun onActivityResult(r: Int, c: Int, d: Intent?) {
               if (r == 3) d?.data?.let { importar(it) }
+              if (r == 4) d?.data?.let { importar3d(it) }
               if (r == 2) { archivo?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(c, d)); archivo = null }
             }
 
@@ -159,6 +178,9 @@ jobs:
               }
               @JavascriptInterface fun compartir(t: String) = runOnUiThread {
                 startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t), "Guardar copia"))
+              }
+              @JavascriptInterface fun elegir3d() = runOnUiThread {
+                startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("*/*"), 4)
               }
               @JavascriptInterface fun callar() = runOnUiThread { parar(); tts.stop(); js("hablando(false,true)") }
               @JavascriptInterface fun escuchar() = runOnUiThread { oir() }
@@ -253,6 +275,8 @@ jobs:
             override fun onError(e: Exception) = js("aviso('Error de micrófono')")
             override fun onTimeout() = parar()
             override fun onPause() { super.onPause(); parar() }
+            override fun onResume() { super.onResume(); web.onResume(); js("window.c&&c.despierta&&Android.escuchar()") }
+            override fun onStop() { super.onStop(); web.onPause() }
             override fun onDestroy() { tts.shutdown(); super.onDestroy() }
           }
           EOF
@@ -260,53 +284,181 @@ jobs:
           cat > app/src/main/assets/index.html <<'EOF'
           <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
           <style>
-          :root{--ac:#7c5cff}*{box-sizing:border-box}
-          body{margin:0;height:100vh;display:flex;flex-direction:column;color:#f1f2ff;font:16px system-ui;background:radial-gradient(circle at 50% 0,color-mix(in srgb,var(--ac) 45%,#0c0d1c),#0c0d1c 65%)}
-          button,input,textarea{font:inherit;color:inherit;background:#ffffff14;border:1px solid #ffffff22;border-radius:22px;padding:10px 14px}
-          header{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;font-size:20px}
-          #escena{height:38vh;display:flex;justify-content:center;align-items:center}
-          #av{width:150px;height:150px;border-radius:50%;background:var(--ac) center/cover;font-size:80px;line-height:150px;text-align:center;box-shadow:0 0 50px var(--ac)}
-          .talk{animation:t .35s infinite alternate}@keyframes t{to{transform:scale(1.08)}}
-          #chat{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:9px;background:#0007;border-radius:26px 26px 0 0}
-          .m{background:#2a2c52;padding:10px 15px;border-radius:18px 18px 18px 4px;align-self:flex-start;max-width:86%;white-space:pre-wrap;overflow-wrap:anywhere}
-          .u{background:var(--ac);align-self:flex-end;border-radius:18px 18px 4px 18px}
-          footer{display:flex;gap:6px;padding:10px;background:#000a}#q{flex:1;min-width:0}footer button{padding:10px 12px}
-          .on{background:#e0446b}
-          #cfg{position:fixed;inset:0;background:#0c0d1c;overflow:auto;padding:16px}
-          #cfg label{display:block;margin-bottom:12px}#cfg input:not([type=checkbox]),#cfg textarea{width:100%;display:block;margin-top:4px}#cfg button{margin:0 6px 10px 0}
+          :root{--ac:#7c5cff}*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          body{margin:0;height:100vh;display:flex;flex-direction:column;background:#0e0f12;color:#e9eaee;font:15px/1.5 system-ui}
+          button,input,textarea{font:inherit;color:inherit;background:#181a1f;border:1px solid #2a2d35;border-radius:10px;padding:10px 12px}
+          svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;display:block}
+          header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid #1f2228;font-weight:600;font-size:17px}
+          header button,footer button{background:none;border:0;padding:9px;color:#aeb2bd}
+          #escena{height:36vh;flex-shrink:0;display:flex;justify-content:center;align-items:center}
+          #av{width:120px;height:120px;border-radius:50%;background:#181a1f center/cover;border:2px solid var(--ac);font-size:54px;line-height:116px;text-align:center}
+          .talk{animation:t .4s infinite alternate}@keyframes t{to{transform:scale(1.03)}}
+          #chat{flex:1;overflow:auto;padding:12px 16px;display:flex;flex-direction:column;gap:14px;border-top:1px solid #1f2228}
+          .m{white-space:pre-wrap;overflow-wrap:anywhere;align-self:flex-start;max-width:94%}
+          .u{align-self:flex-end;background:#1f2229;border-radius:16px;padding:8px 14px;max-width:84%}
+          footer{margin:8px 10px;display:flex;align-items:center;background:#181a1f;border:1px solid #2a2d35;border-radius:26px;padding:3px 6px}
+          #q{flex:1;min-width:0;border:0;outline:0}footer #send{background:var(--ac);color:#fff;border-radius:50%}
+          footer .on{color:var(--ac)}
+          #cfg{position:fixed;inset:0;background:#0e0f12;overflow:auto;padding:16px}
+          summary{padding:14px 0;font-weight:600;border-bottom:1px solid #1f2228}details{margin-bottom:8px}
+          #cfg label{display:block;margin:12px 0;color:#aeb2bd}#cfg input:not([type=checkbox]),#cfg textarea{width:100%;display:block;margin-top:5px;color:#e9eaee}
+          #cfg button{width:100%;margin:5px 0}input{accent-color:var(--ac)}
           [hidden]{display:none!important}
           </style>
-          <header><b id="tit"></b><button onclick="cfg.hidden=false">⚙️ Ajustes</button></header>
-          <div id="escena" onclick="Android.callar()"><div id="av">🤖</div><canvas id="l2d" hidden></canvas></div>
+          <header><span id="tit"></span><button aria-label="Ajustes" onclick="cfg.hidden=false"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button></header>
+          <div id="escena" onclick="Android.callar()"><div id="av">✦</div><canvas id="l2d" hidden></canvas></div>
           <div id="chat"></div>
-          <footer><button id="call" onclick="llamada()">📞</button><button onclick="Android.escuchar()">🎤</button><button id="clip" onclick="$('img').click()">🖼️</button><input id="img" type="file" accept="image/*" hidden><input id="q" placeholder="Escribe..."><button onclick="enviar()">➤</button></footer>
+          <footer><button id="clip" aria-label="Adjuntar imagen" onclick="$('img').click()"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button><input id="img" type="file" accept="image/*" hidden><input id="q" placeholder="Escribe un mensaje"><button aria-label="Dictar" onclick="Android.escuchar()"><svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 00-3 3v5a3 3 0 006 0V6a3 3 0 00-3-3zM5 11a7 7 0 0014 0M12 18v3"/></svg></button><button id="call" aria-label="Chat de voz" onclick="llamada()"><svg viewBox="0 0 24 24"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg></button><button id="send" aria-label="Enviar o detener" onclick="busy?ctl.abort():enviar()"><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></footer>
           <div id="cfg" hidden>
+          <h3>Ajustes</h3>
+          <details open><summary>Conexión</summary>
           <label>Clave de Gemini<input id="key" type="password"></label>
           <label>Modelo<input id="model"></label>
+          <label><input id="web" type="checkbox"> Buscar en Google (usa Gemini 2.5 Flash-Lite)</label>
+          </details>
+          <details><summary>Personalidad y memoria</summary>
           <label>Nombre<input id="name"></label>
           <label>Personalidad<textarea id="per" rows="3"></textarea></label>
           <label>Lo que debe recordar<textarea id="mem" rows="4"></textarea></label>
+          </details>
+          <details><summary>Apariencia</summary>
           <label>Color<input id="color" type="color"></label>
-          <label>Modelo Live2D (enlace a .model3.json, vacío = foto)<input id="l2url"></label>
           <label>Foto del avatar<input id="foto" type="file" accept="image/*"></label>
+          <label>Modelo Live2D (enlace a .model3.json, vacío = foto)<input id="l2url"></label>
+          <button onclick="Android.importar()">Importar mi Live2D (ZIP)</button>
+          <button onclick="$('l2url').value=c.l2url='';guardar();l2d()">Usar foto</button>
+          <button onclick="Android.elegir3d()">Importar modelo 3D (.glb / .vrm)</button>
+          <button onclick="quitar3d()">Quitar 3D</button>
+          </details>
+          <details><summary>Voz</summary>
           <label>Tono de voz<input id="tono" type="range" min="0.5" max="2" step="0.1"></label>
           <label>Velocidad<input id="ritmo" type="range" min="0.5" max="2" step="0.1"></label>
-          <label><input id="web" type="checkbox"> Buscar en Google (usa Gemini 2.5 Flash-Lite)</label>
-          <label><input id="despierta" type="checkbox"> Escuchar "oye + mi nombre" (gasta batería)</label>
           <label><input id="natural" type="checkbox"> Voz natural de Gemini (gasta límite)</label>
           <label>Voz natural<input id="vozg"></label>
+          <label><input id="despierta" type="checkbox"> Escuchar "oye + mi nombre" (gasta batería)</label>
+          </details>
+          <details><summary>Datos</summary>
           <label>Copia de seguridad<textarea id="copia" rows="2" placeholder="Pega aquí tu copia para restaurarla"></textarea></label>
-          <button onclick="respaldo()">💾 Guardar copia</button><button onclick="restaurar()">♻️ Restaurar</button>
-          <button onclick="Android.importar()">📦 Importar mi Live2D (ZIP)</button><button onclick="$('l2url').value=c.l2url='';guardar();l2d()">Usar foto</button><button onclick="borrar()">🗑️ Borrar chat</button><button onclick="cfg.hidden=true">✅ Listo</button>
+          <button onclick="respaldo()">Guardar copia</button>
+          <button onclick="restaurar()">Restaurar</button>
+          <button onclick="borrar()">Borrar chat</button>
+          </details>
+          <button onclick="cfg.hidden=true">Listo</button>
           </div>
           <script>
           const $=i=>document.getElementById(i),cfg=$("cfg"),av=$("av");
-          const c={key:"",model:"gemini-3.8-flash",name:"Nova",per:"Eres alegre, relajada y hablas como una amiga.",mem:"",color:"#7c5cff",tono:1.2,ritmo:1,web:false,despierta:false,natural:false,vozg:"Kore",foto:"",l2url:"https://cdn.jsdelivr.net/gh/guansss/pixi-live2d-display/test/assets/haru/haru_greeter_t03.model3.json"};
+          const c={key:"",model:"gemini-3.8-flash",name:"Nova",per:"Eres alegre, relajada y hablas como una amiga.",mem:"",color:"#7c5cff",tono:1.2,ritmo:1,web:false,despierta:false,natural:false,vozg:"Kore",foto:"",tres:"",l2url:"https://cdn.jsdelivr.net/gh/guansss/pixi-live2d-display/test/assets/haru/haru_greeter_t03.model3.json"};
           try{Object.assign(c,JSON.parse(localStorage.c||"{}"))}catch(e){}
-          let h=[],busy=false;
+          let h=[],busy=false,ctl;
           function guardar(){localStorage.c=JSON.stringify(c);$("tit").textContent=c.name;document.documentElement.style.setProperty("--ac",c.color);if(c.foto){av.style.backgroundImage="url("+c.foto+")";av.textContent=""}}
           for(const k of ["key","model","name","per","mem","color","tono","ritmo","web","l2url","despierta","natural","vozg"]){const e=$(k),p=["web","despierta","natural"].includes(k)?"checked":"value";e[p]=c[k];e.oninput=()=>{c[k]=e[p];guardar()}}
           $("foto").onchange=e=>{const f=e.target.files[0];if(!f)return;const i=new Image();i.onload=()=>{const v=document.createElement("canvas");v.width=v.height=256;const m=Math.min(i.width,i.height);v.getContext("2d").drawImage(i,(i.width-m)/2,(i.height-m)/2,m,m,0,0,256,256);c.foto=v.toDataURL("image/jpeg",.8);guardar()};i.src=URL.createObjectURL(f)};
           function add(t,u){const d=document.createElement("div");d.className="m"+(u?" u":"");d.textContent=t;$("chat").append(d);d.scrollIntoView();return d}
           function decir(t){const x=t.replace(/[*#_`]/g,"");gesto();if(c.natural&&c.key)natural(x);else Android.hablar(x,+c.tono,+c.ritmo)}
-          let boca=false,enLlamada=false,foto=null;function hablando(s,corte){boca=s;av.classList.toggle("talk",s);if(corte){parar();fin();if(c.despierta)setTimeout(()=>Android.escuchar(),500)}else if(
+          let boca=false,enLlamada=false,foto=null;function hablando(s,corte){boca=s;av.classList.toggle("talk",s);const v=$("m3d");if(v)v.classList.toggle("talk",s);if(corte){parar();fin();if(c.despierta)setTimeout(()=>Android.escuchar(),500)}else if(!s&&(enLlamada||c.despierta))Android.escuchar()}
+          function aviso(t){add(t)}
+          function oyo(t){
+           if(c.despierta&&!enLlamada){
+            const n=x=>x.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,""),p="oye "+n(c.name),i=n(t).indexOf(p);
+            if(i<0){Android.escuchar();return}
+            t=t.slice(i+p.length).trim();if(!t){decir("Dime");return}
+           }
+           $("q").value=t;enviar();
+          }
+          async function enviar(){
+           $("q").placeholder="Escribe un mensaje";const q=$("q").value.trim();if(!q||busy)return;$("q").value="";add(q,true);
+           const r=Android.orden(q);if(r){add(r);decir(r);return}
+           const m=q.match(/^recuerda (que )?(.+)/i);
+           if(m){c.mem+=m[2]+"\n";$("mem").value=c.mem;guardar();add("Anotado");decir("Anotado");return}
+           if(!c.key){fin();add("Pon tu clave de Gemini en Ajustes para que pueda conversar.");return}
+           busy=true;const out=add("Pensando...");
+           const msg={role:"user",parts:[{text:q}]};
+           const body={system_instruction:{parts:[{text:`Te llamas ${c.name}. ${c.per} Responde breve en español. Hoy es ${new Date().toDateString()}. Recuerdas del usuario:\n${c.mem}`}]},contents:[...h.slice(-12),foto?{role:"user",parts:[{inline_data:{mime_type:"image/jpeg",data:foto}},...msg.parts]}:msg]};
+           if(c.web)body.tools=[{google_search:{}}];
+           try{
+            ctl=new AbortController();
+            const res=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+(c.web?"gemini-2.5-flash-lite":c.model.trim())+":streamGenerateContent?alt=sse",{method:"POST",signal:ctl.signal,headers:{"Content-Type":"application/json","x-goog-api-key":c.key.trim()},body:JSON.stringify(body)});
+            if(!res.ok){if(res.status==429)throw Error("llegaste al límite gratis. Espera un rato.");const d=await res.json();throw Error(d.error.message)}
+            const rd=res.body.getReader(),dec=new TextDecoder();let buf="",t="";
+            for(;;){
+             const{value,done}=await rd.read();if(done)break;
+             buf+=dec.decode(value,{stream:true});const ls=buf.split("\n");buf=ls.pop();
+             for(const l of ls)if(l.startsWith("data:")){const p=JSON.parse(l.slice(5)).candidates?.[0]?.content?.parts||[];t+=p.map(x=>x.text||"").join("")}
+             if(t){out.textContent=t;$("chat").scrollTop=$("chat").scrollHeight}
+            }
+            if(!t)throw Error("respuesta vacía");
+            h.push(msg,{role:"model",parts:[{text:t}]});h=h.slice(-30);localStorage.h=JSON.stringify(h);foto=null;$("clip").classList.remove("on");decir(t);
+            }catch(e){fin();out.textContent=e.name=="AbortError"?"Respuesta detenida.":"No pude responder: "+e.message}
+           busy=false;
+          }
+          let app,modelo,actual;
+          const carga=u=>new Promise((ok,no)=>{const e=document.createElement("script");e.src=u;e.onload=ok;e.onerror=no;document.head.append(e)});
+          async function l2d(){
+           const u=c.l2url.trim();if(u===actual)return;actual=u;
+           try{
+            if(!u)throw 0;
+            if(!app){
+             await carga("https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js");
+             await carga("https://cdn.jsdelivr.net/npm/pixi.js@6.5.10/dist/browser/pixi.min.js");
+             await carga("https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js");
+             app=new PIXI.Application({view:$("l2d"),width:innerWidth,height:Math.round(innerHeight*.38),transparent:true,antialias:false,resolution:1});app.ticker.maxFPS=30;
+            }
+            const m=await PIXI.live2d.Live2DModel.from(u);
+            if(modelo)modelo.destroy();modelo=m;app.stage.addChild(m);
+            m.scale.set(app.screen.height/m.height);m.x=(app.screen.width-m.width)/2;
+            m.internalModel.on("beforeModelUpdate",()=>{if(boca)m.internalModel.coreModel.setParameterValueById("ParamMouthOpenY",Math.abs(Math.sin(Date.now()/90)))});
+            $("l2d").hidden=false;av.hidden=true;
+           }catch(e){$("l2d").hidden=true;av.hidden=false;if(u)add("No pude cargar el modelo Live2D. Revisa el internet o el enlace.")}
+          }
+          function fin(){enLlamada=false;$("call").classList.remove("on")}
+          function llamada(){if(enLlamada){Android.callar();return}enLlamada=true;$("call").classList.add("on");Android.escuchar()}
+          function modeloNuevo(p){c.tres="";const v=$("m3d");if(v)v.remove();c.l2url="https://nova.local/m/"+p+"?t="+Date.now();$("l2url").value=c.l2url;guardar();l2d();add("Modelo importado")}
+          function borrar(){h=[];delete localStorage.h;$("chat").textContent="";add("Chat borrado")}
+          $("img").onchange=e=>{const f=e.target.files[0];if(!f)return;const i=new Image();i.onload=()=>{const k=Math.min(1,1280/Math.max(i.width,i.height)),v=document.createElement("canvas");v.width=i.width*k;v.height=i.height*k;v.getContext("2d").drawImage(i,0,0,v.width,v.height);foto=v.toDataURL("image/jpeg",.8).split(",")[1];$("clip").classList.add("on");add("Imagen lista: escribe qué quieres saber de ella");e.target.value=""};i.src=URL.createObjectURL(f)};
+          function oyendo(){$("q").placeholder="Escuchando..."}
+          function gesto(){if(!modelo)return;const g=Object.keys(modelo.internalModel.motionManager.definitions);if(g.length)modelo.motion(g[Math.random()*g.length|0]);modelo.expression()}
+          let audio,fuente;
+          function parar(){if(fuente){fuente.onended=null;fuente.stop();fuente=null}}
+          async function natural(t){
+           try{
+            const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent",{method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":c.key.trim()},body:JSON.stringify({contents:[{parts:[{text:t}]}],generationConfig:{responseModalities:["AUDIO"],speechConfig:{voiceConfig:{prebuiltVoiceConfig:{voiceName:c.vozg.trim()}}}}})});
+            const d=await r.json(),b=atob(d.candidates[0].content.parts[0].inlineData.data);
+            audio=audio||new AudioContext();await audio.resume();parar();
+            const buf=audio.createBuffer(1,b.length>>1,24000),x=buf.getChannelData(0);
+            for(let i=0;i<x.length;i++){let v=b.charCodeAt(2*i)|b.charCodeAt(2*i+1)<<8;x[i]=(v>32767?v-65536:v)/32768}
+            fuente=audio.createBufferSource();fuente.buffer=buf;fuente.connect(audio.destination);fuente.onended=()=>hablando(false);hablando(true);fuente.start();
+           }catch(e){Android.hablar(t,+c.tono,+c.ritmo)}
+          }
+          function respaldo(){const{key,...d}=c;Android.compartir(JSON.stringify(d))}
+          function restaurar(){try{const d=JSON.parse($("copia").value);delete d.key;Object.assign(c,d);guardar();location.reload()}catch(e){alert("Copia no válida")}}
+          $("despierta").onchange=e=>{if(e.target.checked)Android.escuchar();else Android.callar()};
+          $("escena").addEventListener("click",gesto);
+          window.c=c;
+          if(c.despierta)setTimeout(()=>Android.escuchar(),3000);
+          async function ver3d(){
+           let v=$("m3d");if(v)v.remove();
+           if(!c.tres){actual=undefined;l2d();return}
+           try{
+            await import("https://cdn.jsdelivr.net/npm/@google/model-viewer@3.5.0/dist/model-viewer.min.js");
+            v=document.createElement("model-viewer");v.id="m3d";v.src=c.tres;v.setAttribute("camera-controls","");v.setAttribute("autoplay","");
+            v.style.cssText="width:100%;height:100%";$("escena").append(v);av.hidden=true;$("l2d").hidden=true;
+           }catch(e){add("No pude cargar el visor 3D. Revisa tu internet.")}
+          }
+          function modelo3d(){c.tres="https://nova.local/m/_3d/modelo.glb?t="+Date.now();guardar();ver3d();add("Modelo 3D importado")}
+          function quitar3d(){c.tres="";guardar();ver3d()}
+          try{h=JSON.parse(localStorage.h||"[]");h.forEach(x=>add(x.parts[0].text,x.role=="user"))}catch(e){}
+          $("q").onkeydown=e=>{if(e.key=="Enter")enviar()};
+          $("l2url").onchange=l2d;if(c.tres)ver3d();else l2d();
+          guardar();if(!h.length)add("Hola. ¿En qué te ayudo?");
+          $("chat").oncontextmenu=e=>{if(e.target.classList.contains("m")){e.preventDefault();Android.compartir(e.target.textContent)}};
+          document.addEventListener("visibilitychange",()=>{if(app)document.hidden?app.stop():app.start()});
+          </script>
+          EOF
+
+          curl -fLo m.zip https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip
+          unzip -q m.zip
+          mv vosk-model-small-es-0.42 app/src/main/assets/model-es
+          echo "es-042" > app/src/main/assets/model-es/uuid
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: {name: Nova-APK, path: app/build/outputs/apk/debug/app-debug.apk}
