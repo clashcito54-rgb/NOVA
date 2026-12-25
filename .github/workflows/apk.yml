@@ -32,7 +32,7 @@ jobs:
           android {
             namespace 'com.nova'
             compileSdk 34
-            defaultConfig { applicationId 'com.nova'; minSdk 24; targetSdk 34; versionCode 3; versionName '3.0' }
+            defaultConfig { applicationId 'com.nova'; minSdk 24; targetSdk 34; versionCode 5; versionName '5.0' }
             compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
             kotlinOptions { jvmTarget = '17' }
           }
@@ -51,7 +51,7 @@ jobs:
               <action android:name="android.intent.action.MAIN"/>
               <category android:name="android.intent.category.LAUNCHER"/>
             </intent></queries>
-            <application android:label="Nova" android:allowBackup="false" android:theme="@android:style/Theme.DeviceDefault">
+            <application android:label="Nova" android:allowBackup="false" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -94,7 +94,18 @@ jobs:
               web = WebView(this)
               web.settings.javaScriptEnabled = true
               web.settings.domStorageEnabled = true
+              web.settings.mediaPlaybackRequiresUserGesture = false
               web.addJavascriptInterface(Puente(), "Android")
+              web.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
+                  val u = r.url
+                  if (u.host != "nova.local" || u.path?.startsWith("/m/") != true) return null
+                  val f = java.io.File(filesDir, "l2d/" + u.path!!.removePrefix("/m/"))
+                  if (!f.isFile || !f.canonicalPath.startsWith(filesDir.canonicalPath)) return null
+                  val tipo = when (f.extension) { "json" -> "application/json"; "png" -> "image/png"; else -> "application/octet-stream" }
+                  return WebResourceResponse(tipo, null, f.inputStream()).apply { responseHeaders = mapOf("Access-Control-Allow-Origin" to "*") }
+                }
+              }
               web.webChromeClient = object : WebChromeClient() {
                 override fun onShowFileChooser(w: WebView, c: ValueCallback<Array<Uri>>, p: FileChooserParams): Boolean {
                   archivo?.onReceiveValue(null); archivo = c
@@ -114,8 +125,27 @@ jobs:
             }
 
             override fun onActivityResult(r: Int, c: Int, d: Intent?) {
+              if (r == 3) d?.data?.let { importar(it) }
               if (r == 2) { archivo?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(c, d)); archivo = null }
             }
+
+                      private fun importar(uri: Uri) = Thread {
+              try {
+                val dir = java.io.File(filesDir, "l2d"); dir.deleteRecursively(); dir.mkdirs()
+                var json = ""
+                java.util.zip.ZipInputStream(contentResolver.openInputStream(uri)).use { z ->
+                  while (true) {
+                    val e = z.nextEntry ?: break
+                    val f = java.io.File(dir, e.name)
+                    if (e.isDirectory || !f.canonicalPath.startsWith(dir.canonicalPath + "/")) continue
+                    f.parentFile?.mkdirs(); f.outputStream().use { z.copyTo(it) }
+                    if (e.name.endsWith(".model3.json")) json = e.name
+                  }
+                }
+                if (json.isEmpty()) js("aviso('Ese ZIP no tiene un archivo .model3.json')")
+                else js("modeloNuevo(${JSONObject.quote(Uri.encode(json, "/"))})")
+              } catch (e: Exception) { js("aviso('No pude abrir ese ZIP')") }
+            }.start()
 
             private fun js(codigo: String) = runOnUiThread { web.evaluateJavascript(codigo, null) }
 
@@ -124,9 +154,17 @@ jobs:
                 tts.setPitch(tono); tts.setSpeechRate(ritmo)
                 tts.speak(t.take(3900), TextToSpeech.QUEUE_FLUSH, null, "n")
               }
+                        @JavascriptInterface fun importar() = runOnUiThread {
+                startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("*/*"), 3)
+              }
+              @JavascriptInterface fun compartir(t: String) = runOnUiThread {
+                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t), "Guardar copia"))
+              }
+              @JavascriptInterface fun callar() = runOnUiThread { parar(); tts.stop(); js("hablando(false,true)") }
               @JavascriptInterface fun escuchar() = runOnUiThread { oir() }
               @JavascriptInterface fun orden(o: String): String {
                 val t = limpio(o).trim()
+              extra(t)?.let { return it }
                 if (t.startsWith("abre ")) return abrir(t.substringAfter(" "))
                 if (t.startsWith("pon ") && t.contains("alarma")) return alarma(t)
                 return ""
@@ -141,13 +179,45 @@ jobs:
               val m = model ?: return js("aviso('La voz aún está cargando')")
               rec = Recognizer(m, 16000.0f)
               voz = SpeechService(rec, 16000.0f).also { it.startListening(this) }
-              js("aviso('Escuchando...')")
+              js("oyendo()")
             }
 
             private fun parar() { voz?.stop(); voz?.shutdown(); voz = null; rec?.close(); rec = null }
 
             private fun limpio(s: String) = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD)
               .replace(Regex("\\p{M}"), "")
+
+            private fun numero(t: String): Int? {
+              val n = mapOf("un" to 1,"una" to 1,"dos" to 2,"tres" to 3,"cuatro" to 4,"cinco" to 5,"seis" to 6,"siete" to 7,"ocho" to 8,"nueve" to 9,"diez" to 10,"quince" to 15,"veinte" to 20,"treinta" to 30)
+              return t.split(" ").firstNotNullOfOrNull { n[it] ?: it.toIntOrNull() }
+            }
+
+            private fun extra(t: String): String? {
+              try {
+                if (t.contains("linterna")) {
+                  val cam = getSystemService(CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+                  val id = cam.cameraIdList.first { cam.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
+                  val on = !t.contains("apaga")
+                  cam.setTorchMode(id, on); return if (on) "Linterna encendida" else "Linterna apagada"
+                }
+                if (t.contains("temporizador")) {
+                  val n = numero(t.substringAfter(" de ", "")) ?: return "Di cuántos minutos, por ejemplo: de cinco minutos"
+                  startActivity(Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, if (t.contains("segundo")) n else n * 60))
+                  return "Preparando el temporizador"
+                }
+                if ((t.startsWith("sube") || t.startsWith("baja")) && t.contains("volumen")) {
+                  val a = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+                  a.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, if (t.startsWith("sube")) 1 else -1, android.media.AudioManager.FLAG_SHOW_UI)
+                  return "Listo"
+                }
+                if (t.startsWith("busca ") && (t.contains("youtu") || t.contains("yutu"))) {
+                  val q = t.removePrefix("busca ").substringBefore(" en ")
+                  startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))))
+                  return "Buscando en YouTube"
+                }
+              } catch (e: Exception) { return "Tu teléfono no me dejó hacer eso" }
+              return null
+            }
 
             private fun abrir(pedido: String): String {
               var n = pedido.replace(" ", "")
@@ -191,22 +261,25 @@ jobs:
           <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
           <style>
           :root{--ac:#7c5cff}*{box-sizing:border-box}
-          body{margin:0;height:100vh;display:flex;flex-direction:column;background:#11132a;color:#eef;font:16px system-ui}
-          header{text-align:center;padding:8px}
-          #av{width:110px;height:110px;border-radius:50%;margin:auto;background:var(--ac) center/cover;font-size:60px;line-height:110px}
-          .talk{animation:t .35s infinite alternate}@keyframes t{to{transform:scale(1.1) translateY(-4px)}}
-          #chat{flex:1;overflow:auto;padding:10px;display:flex;flex-direction:column;gap:8px}
-          .m{background:#232650;padding:10px 14px;border-radius:14px;align-self:flex-start;max-width:88%;white-space:pre-wrap;overflow-wrap:anywhere}
-          .u{background:var(--ac);align-self:flex-end}
-          button,input,textarea{font:inherit;color:#eef;background:#232650;border:1px solid #667;border-radius:10px;padding:9px}
-          footer{display:flex;gap:6px;padding:8px}#q{flex:1;min-width:0}
-          #cfg{position:fixed;inset:0;background:#11132a;overflow:auto;padding:16px}
-          #cfg label{display:block;margin-bottom:10px}#cfg input:not([type=checkbox]),#cfg textarea{width:100%;display:block}
+          body{margin:0;height:100vh;display:flex;flex-direction:column;color:#f1f2ff;font:16px system-ui;background:radial-gradient(circle at 50% 0,color-mix(in srgb,var(--ac) 45%,#0c0d1c),#0c0d1c 65%)}
+          button,input,textarea{font:inherit;color:inherit;background:#ffffff14;border:1px solid #ffffff22;border-radius:22px;padding:10px 14px}
+          header{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;font-size:20px}
+          #escena{height:38vh;display:flex;justify-content:center;align-items:center}
+          #av{width:150px;height:150px;border-radius:50%;background:var(--ac) center/cover;font-size:80px;line-height:150px;text-align:center;box-shadow:0 0 50px var(--ac)}
+          .talk{animation:t .35s infinite alternate}@keyframes t{to{transform:scale(1.08)}}
+          #chat{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:9px;background:#0007;border-radius:26px 26px 0 0}
+          .m{background:#2a2c52;padding:10px 15px;border-radius:18px 18px 18px 4px;align-self:flex-start;max-width:86%;white-space:pre-wrap;overflow-wrap:anywhere}
+          .u{background:var(--ac);align-self:flex-end;border-radius:18px 18px 4px 18px}
+          footer{display:flex;gap:6px;padding:10px;background:#000a}#q{flex:1;min-width:0}footer button{padding:10px 12px}
+          .on{background:#e0446b}
+          #cfg{position:fixed;inset:0;background:#0c0d1c;overflow:auto;padding:16px}
+          #cfg label{display:block;margin-bottom:12px}#cfg input:not([type=checkbox]),#cfg textarea{width:100%;display:block;margin-top:4px}#cfg button{margin:0 6px 10px 0}
           [hidden]{display:none!important}
           </style>
-          <header><div id="av">🤖</div><canvas id="l2d" hidden></canvas><b id="tit"></b><br><button onclick="cfg.hidden=false">Ajustes</button></header>
+          <header><b id="tit"></b><button onclick="cfg.hidden=false">⚙️ Ajustes</button></header>
+          <div id="escena" onclick="Android.callar()"><div id="av">🤖</div><canvas id="l2d" hidden></canvas></div>
           <div id="chat"></div>
-          <footer><button onclick="Android.escuchar()">🎤</button><input id="q" placeholder="Escribe..."><button onclick="enviar()">Enviar</button></footer>
+          <footer><button id="call" onclick="llamada()">📞</button><button onclick="Android.escuchar()">🎤</button><button id="clip" onclick="$('img').click()">🖼️</button><input id="img" type="file" accept="image/*" hidden><input id="q" placeholder="Escribe..."><button onclick="enviar()">➤</button></footer>
           <div id="cfg" hidden>
           <label>Clave de Gemini<input id="key" type="password"></label>
           <label>Modelo<input id="model"></label>
@@ -219,67 +292,21 @@ jobs:
           <label>Tono de voz<input id="tono" type="range" min="0.5" max="2" step="0.1"></label>
           <label>Velocidad<input id="ritmo" type="range" min="0.5" max="2" step="0.1"></label>
           <label><input id="web" type="checkbox"> Buscar en Google (usa Gemini 2.5 Flash-Lite)</label>
-          <button onclick="cfg.hidden=true">Listo</button>
+          <label><input id="despierta" type="checkbox"> Escuchar "oye + mi nombre" (gasta batería)</label>
+          <label><input id="natural" type="checkbox"> Voz natural de Gemini (gasta límite)</label>
+          <label>Voz natural<input id="vozg"></label>
+          <label>Copia de seguridad<textarea id="copia" rows="2" placeholder="Pega aquí tu copia para restaurarla"></textarea></label>
+          <button onclick="respaldo()">💾 Guardar copia</button><button onclick="restaurar()">♻️ Restaurar</button>
+          <button onclick="Android.importar()">📦 Importar mi Live2D (ZIP)</button><button onclick="$('l2url').value=c.l2url='';guardar();l2d()">Usar foto</button><button onclick="borrar()">🗑️ Borrar chat</button><button onclick="cfg.hidden=true">✅ Listo</button>
           </div>
           <script>
           const $=i=>document.getElementById(i),cfg=$("cfg"),av=$("av");
-          const c={key:"",model:"gemini-3.8-flash",name:"Nova",per:"Eres alegre, relajada y hablas como una amiga.",mem:"",color:"#7c5cff",tono:1.2,ritmo:1,web:false,foto:"",l2url:"https://cdn.jsdelivr.net/gh/guansss/pixi-live2d-display/test/assets/haru/haru_greeter_t03.model3.json"};
+          const c={key:"",model:"gemini-3.8-flash",name:"Nova",per:"Eres alegre, relajada y hablas como una amiga.",mem:"",color:"#7c5cff",tono:1.2,ritmo:1,web:false,despierta:false,natural:false,vozg:"Kore",foto:"",l2url:"https://cdn.jsdelivr.net/gh/guansss/pixi-live2d-display/test/assets/haru/haru_greeter_t03.model3.json"};
           try{Object.assign(c,JSON.parse(localStorage.c||"{}"))}catch(e){}
           let h=[],busy=false;
           function guardar(){localStorage.c=JSON.stringify(c);$("tit").textContent=c.name;document.documentElement.style.setProperty("--ac",c.color);if(c.foto){av.style.backgroundImage="url("+c.foto+")";av.textContent=""}}
-          for(const k of ["key","model","name","per","mem","color","tono","ritmo","web","l2url"]){const e=$(k),p=k=="web"?"checked":"value";e[p]=c[k];e.oninput=()=>{c[k]=e[p];guardar()}}
+          for(const k of ["key","model","name","per","mem","color","tono","ritmo","web","l2url","despierta","natural","vozg"]){const e=$(k),p=["web","despierta","natural"].includes(k)?"checked":"value";e[p]=c[k];e.oninput=()=>{c[k]=e[p];guardar()}}
           $("foto").onchange=e=>{const f=e.target.files[0];if(!f)return;const i=new Image();i.onload=()=>{const v=document.createElement("canvas");v.width=v.height=256;const m=Math.min(i.width,i.height);v.getContext("2d").drawImage(i,(i.width-m)/2,(i.height-m)/2,m,m,0,0,256,256);c.foto=v.toDataURL("image/jpeg",.8);guardar()};i.src=URL.createObjectURL(f)};
           function add(t,u){const d=document.createElement("div");d.className="m"+(u?" u":"");d.textContent=t;$("chat").append(d);d.scrollIntoView();return d}
-          function decir(t){Android.hablar(t.replace(/[*#_`]/g,""),+c.tono,+c.ritmo)}
-          let boca=false;function hablando(s){boca=s;av.classList.toggle("talk",s)}
-          function aviso(t){add(t)}
-          function oyo(t){$("q").value=t;enviar()}
-          async function enviar(){
-           const q=$("q").value.trim();if(!q||busy)return;$("q").value="";add(q,true);
-           const r=Android.orden(q);if(r){add(r);return}
-           const m=q.match(/^recuerda (que )?(.+)/i);
-           if(m){c.mem+=m[2]+"\n";$("mem").value=c.mem;guardar();add("Anotado");decir("Anotado");return}
-           if(!c.key){add("Pon tu clave de Gemini en Ajustes para que pueda conversar.");return}
-           busy=true;const out=add("Pensando...");
-           const msg={role:"user",parts:[{text:q}]};
-           const body={system_instruction:{parts:[{text:`Te llamas ${c.name}. ${c.per} Responde breve en español. Hoy es ${new Date().toDateString()}. Recuerdas del usuario:\n${c.mem}`}]},contents:[...h.slice(-12),msg]};
-           if(c.web)body.tools=[{google_search:{}}];
-           try{
-            const res=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+(c.web?"gemini-2.5-flash-lite":c.model.trim())+":generateContent",{method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":c.key.trim()},body:JSON.stringify(body)});
-            const d=await res.json();if(!res.ok)throw Error(d.error.message);
-            const t=d.candidates[0].content.parts.map(p=>p.text||"").join("");
-            out.textContent=t;h.push(msg,{role:"model",parts:[{text:t}]});decir(t);
-           }catch(e){out.textContent="No pude responder: "+e.message}
-           busy=false;
-          }
-          let app,modelo,actual;
-          const carga=u=>new Promise((ok,no)=>{const e=document.createElement("script");e.src=u;e.onload=ok;e.onerror=no;document.head.append(e)});
-          async function l2d(){
-           const u=c.l2url.trim();if(u===actual)return;actual=u;
-           try{
-            if(!u)throw 0;
-            if(!app){
-             await carga("https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js");
-             await carga("https://cdn.jsdelivr.net/npm/pixi.js@6.5.10/dist/browser/pixi.min.js");
-             await carga("https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js");
-             app=new PIXI.Application({view:$("l2d"),width:innerWidth,height:Math.round(innerHeight*.38),transparent:true});
-            }
-            const m=await PIXI.live2d.Live2DModel.from(u);
-            if(modelo)modelo.destroy();modelo=m;app.stage.addChild(m);
-            m.scale.set(app.screen.height/m.height);m.x=(app.screen.width-m.width)/2;
-            m.internalModel.on("beforeModelUpdate",()=>{if(boca)m.internalModel.coreModel.setParameterValueById("ParamMouthOpenY",Math.abs(Math.sin(Date.now()/90)))});
-            $("l2d").hidden=false;av.hidden=true;
-           }catch(e){$("l2d").hidden=true;av.hidden=false;if(u)add("No pude cargar el modelo Live2D. Revisa el internet o el enlace.")}
-          }
-          $("l2url").onchange=l2d;l2d();
-          guardar();add("¡Hola! Toca Ajustes para configurarme.");
-          </script>
-          EOF
-
-          curl -fLo m.zip https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip
-          unzip -q m.zip
-          mv vosk-model-small-es-0.42 app/src/main/assets/model-es
-          echo "es-042" > app/src/main/assets/model-es/uuid
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with: {name: Nova-APK, path: app/build/outputs/apk/debug/app-debug.apk}
+          function decir(t){const x=t.replace(/[*#_`]/g,"");gesto();if(c.natural&&c.key)natural(x);else Android.hablar(x,+c.tono,+c.ritmo)}
+          let boca=false,enLlamada=false,foto=null;function hablando(s,corte){boca=s;av.classList.toggle("talk",s);if(corte){parar();fin();if(c.despierta)setTimeout(()=>Android.escuchar(),500)}else if(
