@@ -32,7 +32,7 @@ jobs:
           android {
             namespace 'com.nova'
             compileSdk 34
-            defaultConfig { applicationId 'com.nova'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+            defaultConfig { applicationId 'com.nova'; minSdk 24; targetSdk 34; versionCode 3; versionName '3.0' }
             compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
             kotlinOptions { jvmTarget = '17' }
           }
@@ -45,13 +45,14 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
-            <queries><intent>
+            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent><intent>
               <action android:name="android.intent.action.MAIN"/>
               <category android:name="android.intent.category.LAUNCHER"/>
             </intent></queries>
-            <application android:label="Nova" android:theme="@android:style/Theme.DeviceDefault">
-              <activity android:name=".MainActivity" android:exported="true">
+            <application android:label="Nova" android:allowBackup="false" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
                   <category android:name="android.intent.category.LAUNCHER"/>
@@ -67,45 +68,80 @@ jobs:
           import android.app.Activity
           import android.content.Intent
           import android.content.pm.PackageManager
+          import android.net.Uri
           import android.os.Bundle
           import android.provider.AlarmClock
-          import android.view.Gravity
-          import android.widget.*
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.webkit.*
           import org.json.JSONObject
           import org.vosk.Model
           import org.vosk.Recognizer
           import org.vosk.android.*
           import java.text.Normalizer
+          import java.util.Locale
 
           class MainActivity : Activity(), RecognitionListener {
             private var model: Model? = null
             private var rec: Recognizer? = null
             private var voz: SpeechService? = null
-            private lateinit var texto: TextView
-            private lateinit var boton: Button
+            private lateinit var web: WebView
+            private lateinit var tts: TextToSpeech
+            private var archivo: ValueCallback<Array<Uri>>? = null
 
             override fun onCreate(b: Bundle?) {
               super.onCreate(b)
-              texto = TextView(this).apply { textSize = 22f; gravity = Gravity.CENTER; text = "Cargando voz..." }
-              boton = Button(this).apply { text = "Hablar"; isEnabled = false; setOnClickListener { escuchar() } }
-              setContentView(LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(48, 48, 48, 48)
-                addView(texto); addView(boton)
+              web = WebView(this)
+              web.settings.javaScriptEnabled = true
+              web.settings.domStorageEnabled = true
+              web.addJavascriptInterface(Puente(), "Android")
+              web.webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(w: WebView, c: ValueCallback<Array<Uri>>, p: FileChooserParams): Boolean {
+                  archivo?.onReceiveValue(null); archivo = c
+                  startActivityForResult(p.createIntent(), 2); return true
+                }
+              }
+              setContentView(web)
+              val html = assets.open("index.html").bufferedReader().readText()
+              web.loadDataWithBaseURL("https://nova.local/", html, "text/html", "utf-8", null)
+              tts = TextToSpeech(this) { tts.language = Locale("es", "ES") }
+              tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(id: String?) = js("hablando(true)")
+                override fun onDone(id: String?) = js("hablando(false)")
+                @Deprecated("") override fun onError(id: String?) = js("hablando(false)")
               })
-              StorageService.unpack(this, "model-es", "model",
-                { m -> model = m; boton.isEnabled = true; texto.text = "Di: abre YouTube\no: pon una alarma a las siete" },
-                { e -> texto.text = "Error al cargar la voz: ${e.message}" })
+              StorageService.unpack(this, "model-es", "model", { m -> model = m }, { _ -> })
             }
 
-            private fun escuchar() {
+            override fun onActivityResult(r: Int, c: Int, d: Intent?) {
+              if (r == 2) { archivo?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(c, d)); archivo = null }
+            }
+
+            private fun js(codigo: String) = runOnUiThread { web.evaluateJavascript(codigo, null) }
+
+            inner class Puente {
+              @JavascriptInterface fun hablar(t: String, tono: Float, ritmo: Float) {
+                tts.setPitch(tono); tts.setSpeechRate(ritmo)
+                tts.speak(t.take(3900), TextToSpeech.QUEUE_FLUSH, null, "n")
+              }
+              @JavascriptInterface fun escuchar() = runOnUiThread { oir() }
+              @JavascriptInterface fun orden(o: String): String {
+                val t = limpio(o).trim()
+                if (t.startsWith("abre ")) return abrir(t.substringAfter(" "))
+                if (t.startsWith("pon ") && t.contains("alarma")) return alarma(t)
+                return ""
+              }
+            }
+
+            private fun oir() {
               if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1); return
               }
-              parar()
-              val m = model ?: return
+              parar(); tts.stop()
+              val m = model ?: return js("aviso('La voz aún está cargando')")
               rec = Recognizer(m, 16000.0f)
               voz = SpeechService(rec, 16000.0f).also { it.startListening(this) }
-              texto.text = "Escuchando..."
+              js("aviso('Escuchando...')")
             }
 
             private fun parar() { voz?.stop(); voz?.shutdown(); voz = null; rec?.close(); rec = null }
@@ -113,15 +149,7 @@ jobs:
             private fun limpio(s: String) = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD)
               .replace(Regex("\\p{M}"), "")
 
-            private fun orden(o: String) {
-              val t = limpio(o)
-              texto.text = "Escuché: $o"
-              if (t.contains("alarma")) alarma(t)
-              else if (t.startsWith("abre ") || t.startsWith("abrir ")) abrir(t.substringAfter(" "))
-              else texto.append("\nNo conozco esa orden")
-            }
-
-            private fun abrir(pedido: String) {
+            private fun abrir(pedido: String): String {
               var n = pedido.replace(" ", "")
               if (n.contains("guas") || n.contains("wasa")) n = "whatsapp"
               if (n.contains("yutu") || n.contains("youtu")) n = "youtube"
@@ -129,33 +157,123 @@ jobs:
                 Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
               val app = lista.firstOrNull { limpio(it.loadLabel(packageManager).toString()).replace(" ", "").contains(n) }
               val i = app?.let { packageManager.getLaunchIntentForPackage(it.activityInfo.packageName) }
-              if (i != null) startActivity(i) else texto.append("\nNo encontré esa app")
+                ?: return "No encontré esa app"
+              startActivity(i); return "Abriendo"
             }
 
-            private fun alarma(t: String) {
+            private fun alarma(t: String): String {
               val nums = listOf("una","dos","tres","cuatro","cinco","seis","siete","ocho","nueve","diez","once","doce")
               val resto = t.substringAfter(" a la", "")
               var h = resto.split(" ").map { nums.indexOf(it) + 1 }.firstOrNull { it > 0 }
-              if (h == null) { texto.append("\nDi la hora, por ejemplo: a las siete"); return }
+                ?: return "Di la hora, por ejemplo: a las siete"
               if (t.contains("de la tarde") || t.contains("de la noche")) h = h % 12 + 12
               else if (t.contains("de la manana")) h %= 12
               val min = if (t.contains("y media")) 30 else 0
-              try {
-                startActivity(Intent(AlarmClock.ACTION_SET_ALARM)
-                  .putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, min))
-              } catch (e: Exception) { texto.append("\nNo pude abrir el reloj") }
+              startActivity(Intent(AlarmClock.ACTION_SET_ALARM)
+                .putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, min))
+              return "Preparando la alarma"
             }
 
             override fun onResult(h: String) {
               val s = JSONObject(h).optString("text")
-              if (s.isNotBlank()) { parar(); orden(s) }
+              if (s.isNotBlank()) { parar(); js("oyo(${JSONObject.quote(s)})") }
             }
             override fun onPartialResult(h: String) {}
             override fun onFinalResult(h: String) {}
-            override fun onError(e: Exception) { texto.text = "Error: ${e.message}" }
-            override fun onTimeout() { parar() }
+            override fun onError(e: Exception) = js("aviso('Error de micrófono')")
+            override fun onTimeout() = parar()
             override fun onPause() { super.onPause(); parar() }
+            override fun onDestroy() { tts.shutdown(); super.onDestroy() }
           }
+          EOF
+
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          :root{--ac:#7c5cff}*{box-sizing:border-box}
+          body{margin:0;height:100vh;display:flex;flex-direction:column;background:#11132a;color:#eef;font:16px system-ui}
+          header{text-align:center;padding:8px}
+          #av{width:110px;height:110px;border-radius:50%;margin:auto;background:var(--ac) center/cover;font-size:60px;line-height:110px}
+          .talk{animation:t .35s infinite alternate}@keyframes t{to{transform:scale(1.1) translateY(-4px)}}
+          #chat{flex:1;overflow:auto;padding:10px;display:flex;flex-direction:column;gap:8px}
+          .m{background:#232650;padding:10px 14px;border-radius:14px;align-self:flex-start;max-width:88%;white-space:pre-wrap;overflow-wrap:anywhere}
+          .u{background:var(--ac);align-self:flex-end}
+          button,input,textarea{font:inherit;color:#eef;background:#232650;border:1px solid #667;border-radius:10px;padding:9px}
+          footer{display:flex;gap:6px;padding:8px}#q{flex:1;min-width:0}
+          #cfg{position:fixed;inset:0;background:#11132a;overflow:auto;padding:16px}
+          #cfg label{display:block;margin-bottom:10px}#cfg input:not([type=checkbox]),#cfg textarea{width:100%;display:block}
+          [hidden]{display:none!important}
+          </style>
+          <header><div id="av">🤖</div><canvas id="l2d" hidden></canvas><b id="tit"></b><br><button onclick="cfg.hidden=false">Ajustes</button></header>
+          <div id="chat"></div>
+          <footer><button onclick="Android.escuchar()">🎤</button><input id="q" placeholder="Escribe..."><button onclick="enviar()">Enviar</button></footer>
+          <div id="cfg" hidden>
+          <label>Clave de Gemini<input id="key" type="password"></label>
+          <label>Modelo<input id="model"></label>
+          <label>Nombre<input id="name"></label>
+          <label>Personalidad<textarea id="per" rows="3"></textarea></label>
+          <label>Lo que debe recordar<textarea id="mem" rows="4"></textarea></label>
+          <label>Color<input id="color" type="color"></label>
+          <label>Modelo Live2D (enlace a .model3.json, vacío = foto)<input id="l2url"></label>
+          <label>Foto del avatar<input id="foto" type="file" accept="image/*"></label>
+          <label>Tono de voz<input id="tono" type="range" min="0.5" max="2" step="0.1"></label>
+          <label>Velocidad<input id="ritmo" type="range" min="0.5" max="2" step="0.1"></label>
+          <label><input id="web" type="checkbox"> Buscar en Google (usa Gemini 2.5 Flash-Lite)</label>
+          <button onclick="cfg.hidden=true">Listo</button>
+          </div>
+          <script>
+          const $=i=>document.getElementById(i),cfg=$("cfg"),av=$("av");
+          const c={key:"",model:"gemini-3.8-flash",name:"Nova",per:"Eres alegre, relajada y hablas como una amiga.",mem:"",color:"#7c5cff",tono:1.2,ritmo:1,web:false,foto:"",l2url:"https://cdn.jsdelivr.net/gh/guansss/pixi-live2d-display/test/assets/haru/haru_greeter_t03.model3.json"};
+          try{Object.assign(c,JSON.parse(localStorage.c||"{}"))}catch(e){}
+          let h=[],busy=false;
+          function guardar(){localStorage.c=JSON.stringify(c);$("tit").textContent=c.name;document.documentElement.style.setProperty("--ac",c.color);if(c.foto){av.style.backgroundImage="url("+c.foto+")";av.textContent=""}}
+          for(const k of ["key","model","name","per","mem","color","tono","ritmo","web","l2url"]){const e=$(k),p=k=="web"?"checked":"value";e[p]=c[k];e.oninput=()=>{c[k]=e[p];guardar()}}
+          $("foto").onchange=e=>{const f=e.target.files[0];if(!f)return;const i=new Image();i.onload=()=>{const v=document.createElement("canvas");v.width=v.height=256;const m=Math.min(i.width,i.height);v.getContext("2d").drawImage(i,(i.width-m)/2,(i.height-m)/2,m,m,0,0,256,256);c.foto=v.toDataURL("image/jpeg",.8);guardar()};i.src=URL.createObjectURL(f)};
+          function add(t,u){const d=document.createElement("div");d.className="m"+(u?" u":"");d.textContent=t;$("chat").append(d);d.scrollIntoView();return d}
+          function decir(t){Android.hablar(t.replace(/[*#_`]/g,""),+c.tono,+c.ritmo)}
+          let boca=false;function hablando(s){boca=s;av.classList.toggle("talk",s)}
+          function aviso(t){add(t)}
+          function oyo(t){$("q").value=t;enviar()}
+          async function enviar(){
+           const q=$("q").value.trim();if(!q||busy)return;$("q").value="";add(q,true);
+           const r=Android.orden(q);if(r){add(r);return}
+           const m=q.match(/^recuerda (que )?(.+)/i);
+           if(m){c.mem+=m[2]+"\n";$("mem").value=c.mem;guardar();add("Anotado");decir("Anotado");return}
+           if(!c.key){add("Pon tu clave de Gemini en Ajustes para que pueda conversar.");return}
+           busy=true;const out=add("Pensando...");
+           const msg={role:"user",parts:[{text:q}]};
+           const body={system_instruction:{parts:[{text:`Te llamas ${c.name}. ${c.per} Responde breve en español. Hoy es ${new Date().toDateString()}. Recuerdas del usuario:\n${c.mem}`}]},contents:[...h.slice(-12),msg]};
+           if(c.web)body.tools=[{google_search:{}}];
+           try{
+            const res=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+(c.web?"gemini-2.5-flash-lite":c.model.trim())+":generateContent",{method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":c.key.trim()},body:JSON.stringify(body)});
+            const d=await res.json();if(!res.ok)throw Error(d.error.message);
+            const t=d.candidates[0].content.parts.map(p=>p.text||"").join("");
+            out.textContent=t;h.push(msg,{role:"model",parts:[{text:t}]});decir(t);
+           }catch(e){out.textContent="No pude responder: "+e.message}
+           busy=false;
+          }
+          let app,modelo,actual;
+          const carga=u=>new Promise((ok,no)=>{const e=document.createElement("script");e.src=u;e.onload=ok;e.onerror=no;document.head.append(e)});
+          async function l2d(){
+           const u=c.l2url.trim();if(u===actual)return;actual=u;
+           try{
+            if(!u)throw 0;
+            if(!app){
+             await carga("https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js");
+             await carga("https://cdn.jsdelivr.net/npm/pixi.js@6.5.10/dist/browser/pixi.min.js");
+             await carga("https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js");
+             app=new PIXI.Application({view:$("l2d"),width:innerWidth,height:Math.round(innerHeight*.38),transparent:true});
+            }
+            const m=await PIXI.live2d.Live2DModel.from(u);
+            if(modelo)modelo.destroy();modelo=m;app.stage.addChild(m);
+            m.scale.set(app.screen.height/m.height);m.x=(app.screen.width-m.width)/2;
+            m.internalModel.on("beforeModelUpdate",()=>{if(boca)m.internalModel.coreModel.setParameterValueById("ParamMouthOpenY",Math.abs(Math.sin(Date.now()/90)))});
+            $("l2d").hidden=false;av.hidden=true;
+           }catch(e){$("l2d").hidden=true;av.hidden=false;if(u)add("No pude cargar el modelo Live2D. Revisa el internet o el enlace.")}
+          }
+          $("l2url").onchange=l2d;l2d();
+          guardar();add("¡Hola! Toca Ajustes para configurarme.");
+          </script>
           EOF
 
           curl -fLo m.zip https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip
